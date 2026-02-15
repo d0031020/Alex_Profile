@@ -1,0 +1,424 @@
+//@version=6
+strategy(
+     "Arjo A-Z Core Execution Strategy v6 (HTF 1H / LTF 5m)",
+     overlay=true,
+     pyramiding=0,
+     calc_on_order_fills=true,
+     commission_type=strategy.commission.percent,
+     commission_value=input.float(0.02, "Commission (%)", minval=0.0, step=0.01, group="00. Backtest"),
+     slippage=input.int(1, "Slippage (ticks)", minval=0, group="00. Backtest"),
+     initial_capital=input.float(100000, "Initial Capital", minval=1000, group="00. Backtest")
+)
+
+// -----------------------------------------------------------------------------
+// 01) Core inputs
+// -----------------------------------------------------------------------------
+groupCore = "01. Core Structure"
+htfTf = input.timeframe("60", "HTF timeframe (default 60 = 1H)", group=groupCore)
+pivotLeft = input.int(2, "Pivot Left", minval=1, group=groupCore)
+pivotRight = input.int(2, "Pivot Right", minval=1, group=groupCore)
+warnIfNot5m = input.bool(true, "Show warning when chart is not 5m", group=groupCore)
+
+groupFvg = "02. FVG / Displacement"
+atrLen = input.int(14, "ATR Length", minval=1, group=groupFvg)
+atrMult = input.float(1.0, "Displacement ATR Multiplier", minval=0.1, step=0.1, group=groupFvg)
+fvgMitigationRatio = input.float(0.5, "Mitigation Ratio (0-1)", minval=0.0, maxval=1.0, step=0.05, group=groupFvg)
+maxStoredFvg = input.int(250, "Max stored FVG boxes", minval=50, maxval=1000, group=groupFvg)
+
+groupEntry = "03. Entry Model"
+entryModel = input.string("ST", "entryModel", options=["ST", "TurtleSoup"], group=groupEntry)
+entryType = input.string("Limit", "entryType", options=["Limit", "Market"], group=groupEntry)
+fvgEntryLevel = input.float(0.5, "fvgEntryLevel (0-1)", minval=0.0, maxval=1.0, step=0.05, group=groupEntry)
+patienceBars = input.int(7, "TurtleSoup patience bars", minval=1, group=groupEntry)
+useSweepMidFilter = input.bool(true, "Sweep must respect HTF premium/discount", group=groupEntry)
+oneTradePerFvg = input.bool(true, "Only one trigger per FVG", group=groupEntry)
+
+groupRisk = "04. Risk Management"
+tpMode = input.string("RR", "TP Mode", options=["RR", "LiquidityPivot"], group=groupRisk)
+rrTarget = input.float(2.0, "RR target", minval=1.5, maxval=3.0, step=0.1, group=groupRisk)
+slBufferATR = input.float(0.1, "SL buffer ATR", minval=0.0, step=0.05, group=groupRisk)
+beTriggerR = input.float(1.0, "Break-even trigger (R)", minval=0.0, step=0.1, group=groupRisk)
+beOffsetTicks = input.int(0, "Break-even offset (ticks)", minval=0, group=groupRisk)
+maxTradesPerDay = input.int(0, "Max trades per day (0 = unlimited)", minval=0, group=groupRisk)
+enableMaxDrawdown = input.bool(false, "Enable strategy.risk.max_drawdown", group=groupRisk)
+maxDrawdownPct = input.float(25.0, "Max drawdown %", minval=1.0, maxval=100.0, step=0.5, group=groupRisk)
+
+groupDebug = "05. Visual / Debug"
+showHtfRange = input.bool(true, "Show HTF dealing range and mid", group=groupDebug)
+showFvg = input.bool(true, "Show FVG boxes", group=groupDebug)
+showSweep = input.bool(true, "Show sweep markers", group=groupDebug)
+showTradeLevels = input.bool(true, "Show active/pending SL-TP levels", group=groupDebug)
+
+// -----------------------------------------------------------------------------
+// Optional max drawdown guard
+// -----------------------------------------------------------------------------
+if enableMaxDrawdown
+    strategy.risk.max_drawdown(maxDrawdownPct, strategy.percent_of_equity)
+
+// -----------------------------------------------------------------------------
+// Runtime warning if chart is not 5m
+// -----------------------------------------------------------------------------
+isFiveMinute = timeframe.in_seconds(timeframe.period) == 300
+if warnIfNot5m and barstate.isfirst and not isFiveMinute
+    label.new(bar_index, high, "Recommended chart timeframe: 5m", style=label.style_label_down, textcolor=color.white, color=color.new(color.red, 0))
+
+// -----------------------------------------------------------------------------
+// 02) HTF dealing range from confirmed pivots (non-repaint)
+// -----------------------------------------------------------------------------
+htfPivotHigh = request.security(
+     syminfo.tickerid, htfTf, ta.pivothigh(high, pivotLeft, pivotRight),
+     gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off
+)
+htfPivotLow = request.security(
+     syminfo.tickerid, htfTf, ta.pivotlow(low, pivotLeft, pivotRight),
+     gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off
+)
+
+var float htfHigh = na
+var float htfLow = na
+
+if not na(htfPivotHigh)
+    htfHigh := htfPivotHigh
+if not na(htfPivotLow)
+    htfLow := htfPivotLow
+
+htfMid = na(htfHigh) or na(htfLow) ? na : (htfHigh + htfLow) * 0.5
+inPremium = not na(htfMid) and close > htfMid
+inDiscount = not na(htfMid) and close < htfMid
+
+// -----------------------------------------------------------------------------
+// 03) LTF pivots + sweep logic (confirmed pivots only)
+// -----------------------------------------------------------------------------
+ltfPivotHigh = ta.pivothigh(high, pivotLeft, pivotRight)
+ltfPivotLow = ta.pivotlow(low, pivotLeft, pivotRight)
+
+var float lastPivotHigh = na
+var float lastPivotLow = na
+var int lastPivotHighBar = na
+var int lastPivotLowBar = na
+
+if not na(ltfPivotHigh)
+    lastPivotHigh := ltfPivotHigh
+    lastPivotHighBar := bar_index - pivotRight
+
+if not na(ltfPivotLow)
+    lastPivotLow := ltfPivotLow
+    lastPivotLowBar := bar_index - pivotRight
+
+bool bullSweep = not na(lastPivotLow) and low < lastPivotLow and close > lastPivotLow
+bool bearSweep = not na(lastPivotHigh) and high > lastPivotHigh and close < lastPivotHigh
+
+if useSweepMidFilter
+    bullSweep := bullSweep and inDiscount
+    bearSweep := bearSweep and inPremium
+
+var int lastBullSweepBar = na
+var int lastBearSweepBar = na
+
+if bullSweep
+    lastBullSweepBar := bar_index
+if bearSweep
+    lastBearSweepBar := bar_index
+
+// -----------------------------------------------------------------------------
+// 04) FVG storage
+// 3-candle definition fixed in this script:
+// - Bullish FVG: low > high[2]
+// - Bearish FVG: high < low[2]
+// Displacement bar is bar[1], must exceed ATR threshold.
+// -----------------------------------------------------------------------------
+var box[] fvgBoxes = array.new_box()
+var float[] fvgTopArr = array.new_float()
+var float[] fvgBottomArr = array.new_float()
+var int[] fvgDirArr = array.new_int()         // 1 = bull, -1 = bear
+var bool[] fvgMitigatedArr = array.new_bool()
+var bool[] fvgUsedArr = array.new_bool()
+var int[] fvgBornBarArr = array.new_int()
+var int[] fvgBornTimeArr = array.new_int()
+
+f_add_fvg(_dir, _top, _bottom) =>
+    if array.size(fvgBoxes) >= maxStoredFvg
+        oldBox = array.shift(fvgBoxes)
+        box.delete(oldBox)
+        array.shift(fvgTopArr)
+        array.shift(fvgBottomArr)
+        array.shift(fvgDirArr)
+        array.shift(fvgMitigatedArr)
+        array.shift(fvgUsedArr)
+        array.shift(fvgBornBarArr)
+        array.shift(fvgBornTimeArr)
+    color baseBg = showFvg ? (_dir == 1 ? color.new(color.lime, 84) : color.new(color.red, 84)) : color.new(color.white, 100)
+    color baseBd = showFvg ? (_dir == 1 ? color.new(color.lime, 35) : color.new(color.red, 35)) : color.new(color.white, 100)
+    box b = box.new(left=bar_index - 2, top=_top, right=bar_index, bottom=_bottom, extend=extend.right, bgcolor=baseBg, border_color=baseBd)
+    array.push(fvgBoxes, b)
+    array.push(fvgTopArr, _top)
+    array.push(fvgBottomArr, _bottom)
+    array.push(fvgDirArr, _dir)
+    array.push(fvgMitigatedArr, false)
+    array.push(fvgUsedArr, false)
+    array.push(fvgBornBarArr, bar_index)
+    array.push(fvgBornTimeArr, time)
+    array.size(fvgBoxes) - 1
+
+atr = ta.atr(atrLen)
+impulseBody = math.abs(close[1] - open[1])
+impulseRange = high[1] - low[1]
+hasDisplacement = not na(atr[1]) and ((impulseBody > atrMult * atr[1]) or (impulseRange > atrMult * atr[1]))
+
+rawBullFvg = bar_index >= 2 and low > high[2]
+rawBearFvg = bar_index >= 2 and high < low[2]
+newBullFvg = rawBullFvg and hasDisplacement
+newBearFvg = rawBearFvg and hasDisplacement
+
+int newBullFvgId = na
+float newBullTop = na
+float newBullBottom = na
+if newBullFvg
+    newBullTop := low
+    newBullBottom := high[2]
+    if newBullTop > newBullBottom
+        newBullFvgId := f_add_fvg(1, newBullTop, newBullBottom)
+
+int newBearFvgId = na
+float newBearTop = na
+float newBearBottom = na
+if newBearFvg
+    newBearTop := low[2]
+    newBearBottom := high
+    if newBearTop > newBearBottom
+        newBearFvgId := f_add_fvg(-1, newBearTop, newBearBottom)
+
+// Update mitigation state and visuals for all stored FVG boxes.
+fvgCount = array.size(fvgBoxes)
+if fvgCount > 0
+    for i = 0 to fvgCount - 1
+        thisBox = array.get(fvgBoxes, i)
+        thisTop = array.get(fvgTopArr, i)
+        thisBottom = array.get(fvgBottomArr, i)
+        thisDir = array.get(fvgDirArr, i)
+        thisMitigated = array.get(fvgMitigatedArr, i)
+        thisUsed = array.get(fvgUsedArr, i)
+
+        if not thisMitigated
+            float threshold = thisDir == 1 ? (thisTop - (thisTop - thisBottom) * fvgMitigationRatio) : (thisBottom + (thisTop - thisBottom) * fvgMitigationRatio)
+            bool nowMitigated = thisDir == 1 ? low <= threshold : high >= threshold
+            if nowMitigated
+                thisMitigated := true
+                array.set(fvgMitigatedArr, i, true)
+
+        color bgColor = color.new(color.white, 100)
+        color bdColor = color.new(color.white, 100)
+        if showFvg
+            if thisMitigated
+                bgColor := color.new(color.gray, 88)
+                bdColor := color.new(color.gray, 45)
+            else
+                bgColor := thisDir == 1 ? color.new(color.lime, 84) : color.new(color.red, 84)
+                bdColor := thisDir == 1 ? color.new(color.lime, 35) : color.new(color.red, 35)
+                if thisUsed
+                    bdColor := color.new(color.orange, 0)
+
+        box.set_bgcolor(thisBox, bgColor)
+        box.set_border_color(thisBox, bdColor)
+
+// -----------------------------------------------------------------------------
+// 05) Trade management state
+// -----------------------------------------------------------------------------
+var bool longOrderPending = false
+var bool shortOrderPending = false
+var int longOrderBar = na
+var int shortOrderBar = na
+
+var float plannedLongSL = na
+var float plannedShortSL = na
+var float pendingLongEntry = na
+var float pendingShortEntry = na
+
+var float activeSL = na
+var float activeTP = na
+var float activeRisk = na
+var bool breakEvenMoved = false
+
+var int tradesToday = 0
+if ta.change(time("D")) != 0
+    tradesToday := 0
+
+longFilled = strategy.position_size > 0 and strategy.position_size[1] <= 0
+shortFilled = strategy.position_size < 0 and strategy.position_size[1] >= 0
+positionClosed = strategy.position_size == 0 and strategy.position_size[1] != 0
+
+if longFilled or shortFilled
+    tradesToday += 1
+
+if longFilled
+    longOrderPending := false
+    shortOrderPending := false
+    longOrderBar := na
+    shortOrderBar := na
+    pendingLongEntry := na
+    pendingShortEntry := na
+
+    entryPx = strategy.position_avg_price
+    initSL = na(plannedLongSL) ? (entryPx - atr * slBufferATR) : plannedLongSL
+    if initSL >= entryPx
+        initSL := entryPx - (atr * slBufferATR + syminfo.mintick)
+    risk = entryPx - initSL
+    rrTp = entryPx + rrTarget * risk
+    liqTp = (not na(lastPivotHigh) and lastPivotHigh > entryPx) ? lastPivotHigh : rrTp
+
+    activeSL := initSL
+    activeRisk := risk
+    activeTP := tpMode == "LiquidityPivot" ? liqTp : rrTp
+    breakEvenMoved := false
+    plannedLongSL := na
+    plannedShortSL := na
+
+if shortFilled
+    longOrderPending := false
+    shortOrderPending := false
+    longOrderBar := na
+    shortOrderBar := na
+    pendingLongEntry := na
+    pendingShortEntry := na
+
+    entryPx = strategy.position_avg_price
+    initSL = na(plannedShortSL) ? (entryPx + atr * slBufferATR) : plannedShortSL
+    if initSL <= entryPx
+        initSL := entryPx + (atr * slBufferATR + syminfo.mintick)
+    risk = initSL - entryPx
+    rrTp = entryPx - rrTarget * risk
+    liqTp = (not na(lastPivotLow) and lastPivotLow < entryPx) ? lastPivotLow : rrTp
+
+    activeSL := initSL
+    activeRisk := risk
+    activeTP := tpMode == "LiquidityPivot" ? liqTp : rrTp
+    breakEvenMoved := false
+    plannedLongSL := na
+    plannedShortSL := na
+
+if positionClosed
+    activeSL := na
+    activeTP := na
+    activeRisk := na
+    breakEvenMoved := false
+
+// Safety release for market orders if no fill occurred.
+if entryType == "Market" and longOrderPending and strategy.position_size == 0 and not na(longOrderBar) and bar_index > longOrderBar + 1
+    strategy.cancel("Long")
+    longOrderPending := false
+    longOrderBar := na
+    plannedLongSL := na
+    pendingLongEntry := na
+
+if entryType == "Market" and shortOrderPending and strategy.position_size == 0 and not na(shortOrderBar) and bar_index > shortOrderBar + 1
+    strategy.cancel("Short")
+    shortOrderPending := false
+    shortOrderBar := na
+    plannedShortSL := na
+    pendingShortEntry := na
+
+// -----------------------------------------------------------------------------
+// 06) Entry model
+// -----------------------------------------------------------------------------
+sweepWindowLong = not na(lastBullSweepBar) and bar_index > lastBullSweepBar and (bar_index - lastBullSweepBar) <= patienceBars
+sweepWindowShort = not na(lastBearSweepBar) and bar_index > lastBearSweepBar and (bar_index - lastBearSweepBar) <= patienceBars
+
+longModelReady = entryModel == "ST" ? inDiscount : (inDiscount and sweepWindowLong)
+shortModelReady = entryModel == "ST" ? inPremium : (inPremium and sweepWindowShort)
+
+bool longSignal = not na(newBullFvgId) and longModelReady
+bool shortSignal = not na(newBearFvgId) and shortModelReady
+
+if longSignal and oneTradePerFvg and not na(newBullFvgId)
+    if array.get(fvgUsedArr, newBullFvgId)
+        longSignal := false
+if shortSignal and oneTradePerFvg and not na(newBearFvgId)
+    if array.get(fvgUsedArr, newBearFvgId)
+        shortSignal := false
+
+canTradeToday = maxTradesPerDay <= 0 or tradesToday < maxTradesPerDay
+canSubmit = strategy.position_size == 0 and not longOrderPending and not shortOrderPending and canTradeToday and not na(htfMid)
+
+if canSubmit
+    if longSignal
+        slBuffer = atr * slBufferATR
+        longSL = not na(lastPivotLow) ? (lastPivotLow - slBuffer) : (newBullBottom - slBuffer)
+        longEntryLimit = newBullBottom + (newBullTop - newBullBottom) * fvgEntryLevel
+
+        if entryType == "Limit"
+            strategy.entry("Long", strategy.long, limit=longEntryLimit, comment="Long FVG Limit")
+            pendingLongEntry := longEntryLimit
+        else
+            strategy.entry("Long", strategy.long, comment="Long FVG Market")
+            pendingLongEntry := close
+
+        plannedLongSL := longSL
+        longOrderPending := true
+        longOrderBar := bar_index
+        if oneTradePerFvg
+            array.set(fvgUsedArr, newBullFvgId, true)
+
+    else if shortSignal
+        slBuffer = atr * slBufferATR
+        shortSL = not na(lastPivotHigh) ? (lastPivotHigh + slBuffer) : (newBearTop + slBuffer)
+        shortEntryLimit = newBearBottom + (newBearTop - newBearBottom) * fvgEntryLevel
+
+        if entryType == "Limit"
+            strategy.entry("Short", strategy.short, limit=shortEntryLimit, comment="Short FVG Limit")
+            pendingShortEntry := shortEntryLimit
+        else
+            strategy.entry("Short", strategy.short, comment="Short FVG Market")
+            pendingShortEntry := close
+
+        plannedShortSL := shortSL
+        shortOrderPending := true
+        shortOrderBar := bar_index
+        if oneTradePerFvg
+            array.set(fvgUsedArr, newBearFvgId, true)
+
+// -----------------------------------------------------------------------------
+// 07) Dynamic exits + break-even
+// -----------------------------------------------------------------------------
+if strategy.position_size > 0 and not na(activeSL) and not na(activeTP) and not na(activeRisk)
+    entryPx = strategy.position_avg_price
+    if not breakEvenMoved and beTriggerR > 0 and high >= (entryPx + beTriggerR * activeRisk)
+        activeSL := entryPx + beOffsetTicks * syminfo.mintick
+        breakEvenMoved := true
+    strategy.exit("Long-Exit", from_entry="Long", stop=activeSL, limit=activeTP, comment_profit="TP", comment_loss="SL/BE")
+
+if strategy.position_size < 0 and not na(activeSL) and not na(activeTP) and not na(activeRisk)
+    entryPx = strategy.position_avg_price
+    if not breakEvenMoved and beTriggerR > 0 and low <= (entryPx - beTriggerR * activeRisk)
+        activeSL := entryPx - beOffsetTicks * syminfo.mintick
+        breakEvenMoved := true
+    strategy.exit("Short-Exit", from_entry="Short", stop=activeSL, limit=activeTP, comment_profit="TP", comment_loss="SL/BE")
+
+// -----------------------------------------------------------------------------
+// 08) Visuals
+// -----------------------------------------------------------------------------
+plotHtfHigh = plot(showHtfRange ? htfHigh : na, "HTF High", color=color.new(color.red, 0), linewidth=2, style=plot.style_linebr)
+plotHtfLow = plot(showHtfRange ? htfLow : na, "HTF Low", color=color.new(color.green, 0), linewidth=2, style=plot.style_linebr)
+plot(showHtfRange ? htfMid : na, "HTF Mid", color=color.new(color.yellow, 0), linewidth=2, style=plot.style_linebr)
+fill(plotHtfHigh, plotHtfLow, color=showHtfRange ? color.new(color.blue, 92) : na)
+
+plotshape(showSweep and bullSweep, title="Bull Sweep", style=shape.labelup, location=location.belowbar, color=color.new(color.lime, 0), textcolor=color.white, text="Bull Sweep", size=size.tiny)
+plotshape(showSweep and bearSweep, title="Bear Sweep", style=shape.labeldown, location=location.abovebar, color=color.new(color.red, 0), textcolor=color.white, text="Bear Sweep", size=size.tiny)
+
+plot(showTradeLevels and strategy.position_size != 0 ? activeSL : na, "Active SL", color=color.new(color.red, 0), linewidth=2, style=plot.style_linebr)
+plot(showTradeLevels and strategy.position_size != 0 ? activeTP : na, "Active TP", color=color.new(color.green, 0), linewidth=2, style=plot.style_linebr)
+plot(showTradeLevels and strategy.position_size == 0 and longOrderPending ? pendingLongEntry : na, "Pending Long Entry", color=color.new(color.lime, 0), linewidth=1, style=plot.style_circles)
+plot(showTradeLevels and strategy.position_size == 0 and shortOrderPending ? pendingShortEntry : na, "Pending Short Entry", color=color.new(color.red, 0), linewidth=1, style=plot.style_circles)
+
+// -----------------------------------------------------------------------------
+// 09) Notes / validation checklist
+// -----------------------------------------------------------------------------
+// Validation steps:
+// 1) Apply strategy on a 5m chart.
+// 2) Check HTF high/low/mid update only after 1H pivots are confirmed.
+// 3) Check FVG boxes are created from confirmed bars and do not repaint.
+// 4) Check sweep and ST/TurtleSoup entries match definitions.
+//
+// Not implemented by design:
+// - Killzone session filter: intentionally disabled in this version.
+// - News-day discretionary filter: not programmatic in base TV data.
+//   Suggested proxy: ATR spike filter (e.g., ATR > SMA(ATR, n) * k).
