@@ -5,14 +5,23 @@ strategy(
      pyramiding=0,
      calc_on_order_fills=true,
      commission_type=strategy.commission.percent,
-     commission_value=input.float(0.02, "Commission (%)", minval=0.0, step=0.01, group="00. Backtest"),
-     slippage=input.int(1, "Slippage (ticks)", minval=0, group="00. Backtest"),
-     initial_capital=input.float(100000, "Initial Capital", minval=1000, group="00. Backtest")
+     commission_value=0.02,
+     slippage=1,
+     initial_capital=100000
 )
 
 // -----------------------------------------------------------------------------
 // 01) Core inputs
+// NOTE:
+// TradingView strategy() declaration requires constants for commission/slippage/
+// initial capital. So the 00.Backtest inputs below are reference values that you
+// should manually sync in Strategy Properties for exact backtest settings.
 // -----------------------------------------------------------------------------
+groupBacktest = "00. Backtest (sync with Strategy Properties)"
+commissionPctInput = input.float(0.02, "Commission (%)", minval=0.0, step=0.01, group=groupBacktest)
+slippageTicksInput = input.int(1, "Slippage (ticks)", minval=0, group=groupBacktest)
+initialCapitalInput = input.float(100000, "Initial Capital", minval=1000, group=groupBacktest)
+
 groupCore = "01. Core Structure"
 htfTf = input.timeframe("60", "HTF timeframe (default 60 = 1H)", group=groupCore)
 pivotLeft = input.int(2, "Pivot Left", minval=1, group=groupCore)
@@ -61,6 +70,8 @@ if enableMaxDrawdown
 isFiveMinute = timeframe.in_seconds(timeframe.period) == 300
 if warnIfNot5m and barstate.isfirst and not isFiveMinute
     label.new(bar_index, high, "Recommended chart timeframe: 5m", style=label.style_label_down, textcolor=color.white, color=color.new(color.red, 0))
+if barstate.isfirst and (commissionPctInput != 0.02 or slippageTicksInput != 1 or initialCapitalInput != 100000)
+    label.new(bar_index, high, "Sync 00.Backtest inputs in Strategy Properties", style=label.style_label_down, textcolor=color.white, color=color.new(color.orange, 0))
 
 // -----------------------------------------------------------------------------
 // 02) HTF dealing range from confirmed pivots (non-repaint)
